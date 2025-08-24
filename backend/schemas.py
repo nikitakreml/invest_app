@@ -78,3 +78,14 @@ class GoogleSheetsApiKey(BaseModel):
 
 class TopUpWithdrawRequest(BaseModel):
     amount: float # Schema for top-up/withdraw requests
+
+class PortfolioSummary(BaseModel):
+    total_value: float
+    profit_loss: float
+    annualized_return: Optional[float] = None # Placeholder for now
+    sharpe_ratio: Optional[float] = None      # Placeholder for now
+    max_drawdown: Optional[float] = None      # Placeholder for now
+    message: Optional[str] = None
+
+    class Config:
+        from_attributes = True

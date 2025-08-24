@@ -1,13 +1,14 @@
 <template>
   <div class="dashboard-container">
-    <h1>Dashboard / Summary</h1>
+    <h1>Dashboard</h1>
     
     <div class="balance-card summary-card">
+      <p>Total Portfolio Value: <span class="summary-value">{{ formattedTotalPortfolioValue }}</span></p>
       <p>Cash Balance: <span class="summary-value">{{ formattedBalance }}</span></p>
       <div class="balance-actions">
         <input type="number" v-model.number="amount" placeholder="Amount" class="amount-input" />
-        <button @click="topUp" class="top-up-button">Top Up</button>
-        <button @click="withdraw" class="withdraw-button">Withdraw</button>
+        <button @click="topUp" class="top-up-button">Top Up Cash</button>
+        <button @click="withdraw" class="withdraw-button">Withdraw Cash</button>
       </div>
       <p v-if="balanceMessage" :class="{'message-success': isSuccess, 'message-error': !isSuccess}">{{ balanceMessage }}</p>
     </div>
@@ -15,38 +16,34 @@
     <div class="portfolio-chart-card summary-card">
       <h2>Portfolio Composition</h2>
       <pie-chart :data="portfolioCompositionData" :colors="chartColors" :donut="true" :legend="'right'" :suffix="'$'"></pie-chart>
-      <p class="total-portfolio-value">Total Portfolio Value: <span class="summary-value">{{ formattedTotalPortfolioValue }}</span></p>
       <p v-if="portfolioMessage" class="message-info">{{ portfolioMessage }}</p>
     </div>
 
-    <p>Selected Period: {{ period }}</p>
-    <div class="button-group">
-      <button @click="setPeriod('day')" :class="{ active: period === 'day' }">Day</button>
-      <button @click="setPeriod('month')" :class="{ active: period === 'month' }">Month</button>
-      <button @click="setPeriod('year')" :class="{ active: period === 'year' }">Year</button>
-      <button @click="setPeriod('all_time')" :class="{ active: period === 'all_time' }">All Time</button>
-    </div>
-
-    <div class="summary-card" v-if="summary.message && (summary.current_total === 0 && summary.rate_of_return === 0)">
-      <p>{{ summary.message }}</p>
-    </div>
-    <div class="summary-card" v-else>
-      <p>Current Total: <span class="summary-value">{{ summary.current_total }}</span></p>
-      <p>Rate of Return: <span :class="{'summary-value': true, 'positive': summary.rate_of_return > 0, 'negative': summary.rate_of_return < 0}">{{ summary.rate_of_return }}%</span></p>
+    <div class="summary-card">
+      <h2>Portfolio Performance</h2>
+      <p>Profit & Loss (P&L): <span :class="{'summary-value': true, 'positive': summary.profit_loss > 0, 'negative': summary.profit_loss < 0}">{{ formattedProfitLoss }}</span></p>
+      <p>Annualized Return: <span class="summary-value">{{ formattedAnnualizedReturn }}</span></p>
+      <p>Sharpe Ratio: <span class="summary-value">{{ formattedSharpeRatio }}</span></p>
+      <p>Max Drawdown: <span class="summary-value">{{ formattedMaxDrawdown }}</span></p>
+      <p v-if="summary.message" class="message-info">{{ summary.message }}</p>
     </div>
   </div>
 </template>
 
 <script>
-import { ref, onMounted, computed } from 'vue';
+import { ref, onMounted, computed, watch } from 'vue';
 
 export default {
   name: 'Dashboard',
   setup() {
-    const period = ref('all_time');
+    console.log("Dashboard setup started");
+    // Removed period ref as summary is no longer period-based in the same way
     const summary = ref({
-      current_total: 0,
-      rate_of_return: 0,
+      total_value: 0,
+      profit_loss: 0,
+      annualized_return: null,
+      sharpe_ratio: null,
+      max_drawdown: null,
       message: 'Loading...'
     });
     const currentBalance = ref(0);
@@ -55,20 +52,31 @@ export default {
     const isSuccess = ref(true);
 
     const portfolioCompositionData = ref([]);
-    const totalPortfolioValue = ref(0);
+    const totalPortfolioValue = ref(0); // This will now come from /portfolio/summary
     const portfolioMessage = ref('');
 
     const chartColors = ["#0A21C0", "#2C2E3A", "#050A44", "#B3B4BD", "#141619"]; // Custom chart colors
 
     const formattedBalance = computed(() => `$${currentBalance.value.toFixed(2)}`);
-    const formattedTotalPortfolioValue = computed(() => `$${totalPortfolioValue.value.toFixed(2)}`);
+    const formattedTotalPortfolioValue = computed(() => `$${summary.value.total_value.toFixed(2)}`);
+    const formattedProfitLoss = computed(() => `$${summary.value.profit_loss.toFixed(2)}`);
+    const formattedAnnualizedReturn = computed(() => summary.value.annualized_return !== null ? `${summary.value.annualized_return.toFixed(2)}%` : 'N/A');
+    const formattedSharpeRatio = computed(() => summary.value.sharpe_ratio !== null ? summary.value.sharpe_ratio.toFixed(2) : 'N/A');
+    const formattedMaxDrawdown = computed(() => summary.value.max_drawdown !== null ? `${summary.value.max_drawdown.toFixed(2)}%` : 'N/A');
+
+    // Watch for changes in portfolioCompositionData to log its content for debugging
+    watch(portfolioCompositionData, (newData) => {
+      console.log("portfolioCompositionData changed:", newData);
+    });
 
     const fetchUserData = async () => {
+      console.log("Fetching user data (cash balance)...");
       try {
         const response = await fetch('http://localhost:8000/users/me/settings');
         if (response.ok) {
           const data = await response.json();
-          currentBalance.value = data.balance; // Update current balance
+          currentBalance.value = data.balance; // Update current cash balance
+          console.log("User data fetched. Cash Balance:", currentBalance.value);
         } else {
           console.error("Failed to fetch user settings.");
         }
@@ -77,31 +85,41 @@ export default {
       }
     };
 
-    const fetchSummary = async (p) => {
+    const fetchSummary = async () => {
+      console.log("Fetching portfolio summary...");
       try {
-        const response = await fetch(`http://localhost:8000/portfolio/summary?period=${p}`);
-        const data = await response.json();
-        summary.value.current_total = data.current_total;
-        summary.value.rate_of_return = data.rate_of_return;
-        summary.value.message = data.message || null; // Set message if present, else null
+        const response = await fetch(`http://localhost:8000/portfolio/summary`);
+        if (response.ok) {
+          const data = await response.json();
+          summary.value.total_value = data.total_value;
+          summary.value.profit_loss = data.profit_loss;
+          summary.value.annualized_return = data.annualized_return;
+          summary.value.sharpe_ratio = data.sharpe_ratio;
+          summary.value.max_drawdown = data.max_drawdown;
+          summary.value.message = data.message || null; // Set message if present, else null
+          console.log("Summary fetched:", summary.value);
+        } else {
+          console.error("Failed to fetch portfolio summary.");
+          summary.value.message = 'Error fetching summary.';
+        }
       } catch (error) {
         console.error("Error fetching summary:", error);
-        summary.value.current_total = 'Error';
-        summary.value.rate_of_return = 'Error';
         summary.value.message = 'Error fetching summary.';
       }
     };
 
     const fetchPortfolioComposition = async () => {
+      console.log("Fetching portfolio composition...");
       try {
         const response = await fetch('http://localhost:8000/portfolio/composition');
         if (response.ok) {
           const data = await response.json();
           portfolioCompositionData.value = data.composition;
-          totalPortfolioValue.value = data.total_portfolio_value;
+          // totalPortfolioValue.value = data.total_portfolio_value; // No longer needed here, comes from summary
           portfolioMessage.value = data.message || '';
           console.log("Portfolio Composition Data from backend:", data);
           console.log("Data passed to chart:", portfolioCompositionData.value);
+          // console.log("Total Portfolio Value:", totalPortfolioValue.value); // No longer needed here
         } else {
           console.error("Failed to fetch portfolio composition.");
           portfolioMessage.value = "Failed to load portfolio composition.";
@@ -118,6 +136,7 @@ export default {
         isSuccess.value = false;
         return;
       }
+      console.log(`Topping up cash by ${amount.value}...`);
       try {
         const response = await fetch('http://localhost:8000/users/me/top-up', {
           method: 'POST',
@@ -129,10 +148,11 @@ export default {
         if (response.ok) {
           const data = await response.json();
           currentBalance.value = data.balance;
-          balanceMessage.value = `Successfully topped up $${amount.value.toFixed(2)}.`;
+          balanceMessage.value = `Successfully topped up $${amount.value.toFixed(2)} to cash balance.`;
           isSuccess.value = true;
           amount.value = 0; // Reset amount input
-          fetchPortfolioComposition(); // Refresh portfolio data after balance change
+          fetchPortfolioComposition(); // Refresh portfolio composition after cash balance change
+          fetchSummary(); // Refresh summary after cash balance change
         } else {
           const errorData = await response.json();
           balanceMessage.value = `Top-up failed: ${errorData.detail || response.statusText}`;
@@ -140,7 +160,7 @@ export default {
         }
       } catch (error) {
         console.error("Error topping up:", error);
-        balanceMessage.value = "Error topping up account.";
+        balanceMessage.value = "Error topping up cash account.";
         isSuccess.value = false;
       }
     };
@@ -151,6 +171,7 @@ export default {
         isSuccess.value = false;
         return;
       }
+      console.log(`Withdrawing cash by ${amount.value}...`);
       try {
         const response = await fetch('http://localhost:8000/users/me/withdraw', {
           method: 'POST',
@@ -162,10 +183,11 @@ export default {
         if (response.ok) {
           const data = await response.json();
           currentBalance.value = data.balance;
-          balanceMessage.value = `Successfully withdrew $${amount.value.toFixed(2)}.`;
+          balanceMessage.value = `Successfully withdrew $${amount.value.toFixed(2)} from cash balance.`;
           isSuccess.value = true;
           amount.value = 0; // Reset amount input
-          fetchPortfolioComposition(); // Refresh portfolio data after balance change
+          fetchPortfolioComposition(); // Refresh portfolio composition after cash balance change
+          fetchSummary(); // Refresh summary after cash balance change
         } else {
           const errorData = await response.json();
           balanceMessage.value = `Withdrawal failed: ${errorData.detail || response.statusText}`;
@@ -173,24 +195,26 @@ export default {
         }
       } catch (error) {
         console.error("Error withdrawing:", error);
-        balanceMessage.value = "Error withdrawing from account.";
+        balanceMessage.value = "Error withdrawing from cash account.";
         isSuccess.value = false;
       }
     };
 
-    const setPeriod = (p) => {
-      period.value = p;
-      fetchSummary(p);
-    };
+    // setPeriod is no longer directly used for summary, removing it.
+    // const setPeriod = (p) => {
+    //   period.value = p;
+    //   fetchSummary(p);
+    // };
 
     onMounted(() => {
-      fetchUserData(); // Fetch user balance on mount
-      fetchSummary(period.value);
-      fetchPortfolioComposition(); // Fetch portfolio composition on mount
+      console.log("Dashboard component mounted.");
+      fetchUserData(); // Fetch user cash balance on mount
+      fetchSummary(); // Fetch new portfolio summary on mount
+      fetchPortfolioComposition(); // Fetch portfolio composition and total value on mount
     });
 
     return {
-      period,
+      // period, // Removed
       summary,
       currentBalance,
       formattedBalance,
@@ -198,11 +222,15 @@ export default {
       balanceMessage,
       isSuccess,
       portfolioCompositionData,
-      totalPortfolioValue,
+      // totalPortfolioValue, // Removed as it's now part of summary
       formattedTotalPortfolioValue,
+      formattedProfitLoss,
+      formattedAnnualizedReturn,
+      formattedSharpeRatio,
+      formattedMaxDrawdown,
       portfolioMessage,
       chartColors,
-      setPeriod,
+      // setPeriod, // Removed
       topUp,
       withdraw
     };
@@ -379,6 +407,15 @@ p {
   transform: translateY(30px);
   animation: fadeInSlideUp 0.6s ease-out forwards;
   border: 1px solid rgba(var(--color-light-grey-blue-rgb), 0.1);
+}
+
+.summary-card h2 {
+  color: var(--text-color-dark);
+  margin-top: 0;
+  margin-bottom: 25px;
+  font-size: 1.8rem;
+  font-weight: 700;
+  text-align: center;
 }
 
 .summary-card p {

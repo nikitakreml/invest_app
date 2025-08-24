@@ -98,3 +98,36 @@ def create_asset(db: Session, asset: schemas.AssetCreate):
     db.commit()
     db.refresh(db_asset)
     return db_asset
+
+def get_asset_holdings_and_cost_basis(db: Session, portfolio_id: int):
+    # This function calculates the net quantity and average cost basis for each asset
+    # in a given portfolio.
+    asset_data = {}
+    transactions = db.query(models.Transaction).options(joinedload(models.Transaction.asset)).filter(models.Transaction.portfolio_id == portfolio_id).all()
+
+    for transaction in transactions:
+        ticker = transaction.asset.ticker
+        if ticker not in asset_data:
+            asset_data[ticker] = {"name": transaction.asset.name, "quantity": 0.0, "total_cost": 0.0, "average_cost": 0.0, "asset_id": transaction.asset.id}
+        
+        if transaction.type == "Buy":
+            asset_data[ticker]["quantity"] += 1
+            asset_data[ticker]["total_cost"] += transaction.price
+        elif transaction.type == "Sell":
+            asset_data[ticker]["quantity"] -= 1
+            # For simplicity, we are not adjusting total_cost on sells here.
+            # A more robust solution would track FIFO/LIFO or adjust cost basis proportionally.
+            # For P&L calculation, we only care about *current* holdings and their *average* cost basis.
+
+    # Calculate average cost for assets that are still held (quantity > 0)
+    # Create a new dictionary to store the filtered and processed asset data
+    filtered_asset_data = {}
+    for ticker, data in asset_data.items():
+        if data["quantity"] > 0:
+            if data["total_cost"] > 0:
+                data["average_cost"] = data["total_cost"] / data["quantity"]
+            else:
+                data["average_cost"] = 0.0 # Handle cases where total_cost might be 0 but quantity > 0
+            filtered_asset_data[ticker] = data
+
+    return list(filtered_asset_data.values())

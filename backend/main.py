@@ -136,9 +136,9 @@ def create_transaction(
 
     # Adjust user balance based on transaction type
     if new_transaction.type == "Buy":
-        crud.update_user_balance(db, user_id, -new_transaction.price) # Debit for buy
+        crud.update_user_balance(db, user_id, -new_transaction.price) # Debit for buy (cash balance)
     elif new_transaction.type == "Sell":
-        crud.update_user_balance(db, user_id, new_transaction.price) # Credit for sell
+        crud.update_user_balance(db, user_id, new_transaction.price) # Credit for sell (cash balance)
 
     db.refresh(new_transaction)
     return new_transaction
@@ -209,75 +209,104 @@ def delete_transaction(
     return {"message": "Transaction deleted"}
 
 
-@app.get("/portfolio/summary")
+@app.get("/portfolio/summary", response_model=schemas.PortfolioSummary)
 def get_portfolio_summary(
-    period: str = "all_time",
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id)
 ):
-    # Calculate start date based on the period
-    today = date.today()
-    start_date = None
-    if period == "day":
-        start_date = today - timedelta(days=1)
-    elif period == "month":
-        start_date = today - timedelta(days=30)
-    elif period == "year":
-        start_date = today - timedelta(days=365)
-    
+    user = crud.get_user(db, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
     user_portfolios = crud.get_portfolios(db, user_id)
-    if not user_portfolios:
-        return {
-            "period": period,
-            "current_total": 0,
-            "rate_of_return": 0,
-            "message": "No portfolios found for this user."
-        }
+    default_portfolio = user_portfolios[0] if user_portfolios else None
 
-    all_transactions = []
-    for portfolio in user_portfolios:
-        query = db.query(models.Transaction).options(joinedload(models.Transaction.asset)).filter(models.Transaction.portfolio_id == portfolio.id)
-        if start_date:
-            query = query.filter(models.Transaction.date >= start_date)
-        transactions_for_portfolio = query.all()
-        all_transactions.extend(transactions_for_portfolio)
+    if not user.tinkoff_invest_api_token:
+        # Calculate P&L from completed transactions (realized P&L)
+        total_realized_profit_loss = 0.0
+        # This will store a list of buy prices for each asset to simulate FIFO
+        asset_buy_prices = {}
 
-    if not all_transactions:
-        return {
-            "period": period,
-            "current_total": 0,
-            "rate_of_return": 0,
-            "message": "No transactions found for this period."
-        }
+        if default_portfolio:
+            transactions = db.query(models.Transaction) \
+                           .options(joinedload(models.Transaction.asset)) \
+                           .filter(models.Transaction.portfolio_id == default_portfolio.id) \
+                           .order_by(models.Transaction.date, models.Transaction.id) \
+                           .all()
 
-    current_total = 0.0
-    initial_investment = 0.0
+            for transaction in transactions:
+                ticker = transaction.asset.ticker
+                if ticker not in asset_buy_prices:
+                    asset_buy_prices[ticker] = []
 
-    for transaction in all_transactions:
-        if transaction.type == "Buy":
-            current_total -= transaction.price # Outflow
-            initial_investment += transaction.price
-        elif transaction.type == "Sell":
-            current_total += transaction.price # Inflow
-    
-    rate_of_return = 0.0
-    if initial_investment > 0:
-        # The current_total here represents the net change based on buy/sell prices.
-        # To calculate rate of return, we should consider the *profit/loss* relative to the *initial investment*.
-        # Simplified: (current_value - initial_investment) / initial_investment
-        # For now, let's assume current_total is the 'current_value' minus the initial_investment for simplicity in this stub.
-        # This needs more robust logic for actual portfolio performance.
-        # If current_total is the net of buys and sells, then the 'profit' is `current_total`.
-        profit = current_total # If positive, it's profit, if negative, it's loss
-        rate_of_return = (profit / initial_investment) * 100
+                if transaction.type == "Buy":
+                    asset_buy_prices[ticker].append(transaction.price)
+                elif transaction.type == "Sell":
+                    if asset_buy_prices[ticker]:
+                        # Assume FIFO: take the oldest buy price
+                        buy_price = asset_buy_prices[ticker].pop(0)
+                        realized_profit = transaction.price - buy_price
+                        total_realized_profit_loss += realized_profit
+                    else:
+                        print(f"Warning: Sold {ticker} without a corresponding buy transaction in history (realized P&L). Transaction ID: {transaction.id}")
 
-    return {
-        "period": period,
-        "current_total": round(current_total, 2),
-        "rate_of_return": round(rate_of_return, 2), # As percentage
-        "message": "Portfolio summary calculated."
-    }
+        return schemas.PortfolioSummary(
+            total_value=round(user.balance, 2), # Only cash balance if no token
+            profit_loss=round(total_realized_profit_loss, 2),
+            message="Tinkoff Invest API token not set. P&L calculated from completed transactions (cash balance only)."
+        )
 
+    # Existing logic for when token IS set (live asset prices)
+    if not default_portfolio:
+        return schemas.PortfolioSummary(
+            total_value=user.balance,
+            profit_loss=0.0,
+            message="No portfolios found. Displaying only cash balance."
+        )
+
+    # Get asset holdings and cost basis
+    asset_holdings = crud.get_asset_holdings_and_cost_basis(db, default_portfolio.id)
+
+    total_asset_value = 0.0
+    total_profit_loss = 0.0
+
+    for asset in asset_holdings:
+        try:
+            current_price = get_current_asset_price(asset["ticker"], user.tinkoff_invest_api_token)
+            if current_price is not None:
+                current_market_value = asset["quantity"] * current_price
+                total_asset_value += current_market_value
+                # Ensure average_cost is not 0 to prevent potential division by zero if logic changes
+                if asset["average_cost"] > 0:
+                    total_profit_loss += (current_market_value - (asset["quantity"] * asset["average_cost"])) # P&L for this asset
+                else:
+                    print(f"Warning: Average cost for {asset['name']} ({asset['ticker']}) is zero or less. Cannot calculate P&L correctly.")
+            else:
+                print(f"Warning: Current price for {asset['name']} ({asset['ticker']}) unavailable (live P&L). Using 0 for asset value in total.")
+        except Exception as e:
+            print(f"Error fetching current price for {asset['name']} ({asset['ticker']}): {e}")
+            # If an error occurs, treat this asset's value as 0 for portfolio total and P&L for now
+            # This prevents the whole API call from failing.
+            pass # Continue processing other assets
+
+    total_portfolio_value = user.balance + total_asset_value
+
+    # Placeholders for advanced metrics
+    annualized_return = 0.0
+    sharpe_ratio = 0.0
+    max_drawdown = 0.0
+    message = "Portfolio summary calculated. Advanced metrics are placeholders and require more historical data."
+    if not user.tinkoff_invest_api_token:
+        message = "Tinkoff Invest API token not set. P&L calculated from completed transactions. Advanced metrics are placeholders."
+
+    return schemas.PortfolioSummary(
+        total_value=round(total_portfolio_value, 2),
+        profit_loss=round(total_profit_loss, 2),
+        annualized_return=round(annualized_return, 2),
+        sharpe_ratio=round(sharpe_ratio, 2),
+        max_drawdown=round(max_drawdown, 2),
+        message=message
+    )
 
 @app.get("/portfolio/composition")
 def get_portfolio_composition(
@@ -288,16 +317,29 @@ def get_portfolio_composition(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if not user.tinkoff_invest_api_token:
-        return {"composition": [], "total_portfolio_value": user.balance, "message": "Tinkoff Invest API token not set. Cannot fetch live asset prices."}
-
     user_portfolios = crud.get_portfolios(db, user_id)
     if not user_portfolios:
-        return {"composition": [{"name": "Cash (Balance)", "value": round(user.balance, 2)}], "total_portfolio_value": user.balance, "message": "No portfolios found. Displaying only cash balance."}
+        return {"composition": [["Cash (Balance)", round(user.balance, 2)]], "total_portfolio_value": user.balance, "message": "No portfolios found. Displaying only cash balance."}
 
     # For simplicity, assume one default portfolio for now
     default_portfolio = user_portfolios[0]
-    
+
+    if not user.tinkoff_invest_api_token:
+        # Calculate composition based on buy prices if token is not set
+        composition_data = []
+        total_portfolio_value_no_token = user.balance
+        composition_data.append(["Cash (Balance)", round(user.balance, 2)])
+
+        asset_holdings_with_cost = crud.get_asset_holdings_and_cost_basis(db, default_portfolio.id)
+        for asset in asset_holdings_with_cost:
+            if asset["quantity"] > 0:
+                # Use total_cost as the value if no token is set
+                composition_data.append([asset["name"], round(asset["total_cost"], 2)])
+                total_portfolio_value_no_token += asset["total_cost"]
+        
+        return {"composition": composition_data, "total_portfolio_value": round(total_portfolio_value_no_token, 2), "message": "Tinkoff Invest API token not set. Asset values based on total buy price."}
+
+    # Existing logic for when token IS set (live asset prices)
     # Calculate current holdings of each asset
     asset_holdings = {}
     transactions = db.query(models.Transaction).options(joinedload(models.Transaction.asset)).filter(models.Transaction.portfolio_id == default_portfolio.id).all()
